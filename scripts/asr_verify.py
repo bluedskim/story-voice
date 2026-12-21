@@ -42,12 +42,9 @@ def asr_debug_enabled() -> bool:
 
 
 def release_mlx_memory() -> None:
-    try:
-        import mlx.core as mx
+    from mlx_memory import release_mlx_memory as _release
 
-        mx.clear_cache()
-    except Exception:
-        pass
+    _release()
 
 
 def extract_transcript(result: Any) -> str:

@@ -514,6 +514,9 @@ class StoryGenerator:
             max_asr_retries=max_asr_retries if max_asr_retries is not None else DEFAULT_MAX_ASR_RETRIES,
         )
         self._TtsSession = TtsSession
+        from mlx_memory import configure_mlx_cache_limit
+
+        configure_mlx_cache_limit()
         t0 = time.time()
         print(f"Loading model {model_id}…", file=sys.stderr)
         self._model = load_model(model_id)
@@ -535,9 +538,9 @@ class StoryGenerator:
 
     def _unload_model(self) -> None:
         self._model = None
-        from asr_verify import release_mlx_memory
+        from mlx_memory import release_mlx_memory_after_unload
 
-        release_mlx_memory()
+        release_mlx_memory_after_unload()
 
     def generate_story(
         self,

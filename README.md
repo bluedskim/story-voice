@@ -112,6 +112,8 @@ python scripts/clone_story.py content/stories/ui-joeun-hyeongje.txt \
 | `STORY_VOICE_LOUDNORM` | 완성본 concat **후** ffmpeg `loudnorm` 2-pass (기본 `1`) |
 | `STORY_VOICE_LOUDNORM_I` | 통합 LUFS 목표 (기본 `-16`) — 대사 EQ 상대 밸런스는 유지 |
 | `STORY_VOICE_ASR_VERIFY` | 청크 ASR 검증·재시도 (기본 `0`, opt-in). CER 0.18, 최대 2회, 50%↑ 실패 시 일괄 재시도 생략. **웹에서 내 목소리로 만들기** 확인 모달의 **발음 확인 후 자동 재생성** 체크 시 JSON `asrVerify`가 있으면 그 값이 우선하고, 없으면 이 환경 변수를 따름 (CLI·`generate_all.py`는 환경 변수만 사용) |
+| `STORY_VOICE_IDLE_UNLOAD_SECONDS` | `serve.py` 생성 워커가 **대기열이 비고** 작업도 없을 때 이 시간(초) 동안 유휴하면 TTS 모델을 언로드 (`gc` + MLX 캐시 정리). 기본 `600`. `0` 이하이면 끔 |
+| `STORY_VOICE_MLX_CACHE_LIMIT_MB` | MLX free-cache 상한 (MB). TTS 모델 로드 직전 적용. 기본 `1024`. `0` 이하이면 설정 안 함 |
 
 참조 음성은 이야기당 한 번 로드합니다. ASR 검증 시 TTS/ASR 모델은 16GB급 메모리를 위해 번갈아 로드합니다.
 
