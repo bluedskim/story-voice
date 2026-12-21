@@ -11,12 +11,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from queue import Empty, Full, Queue
-from typing import Callable
+from typing import Callable, TypeVar
 
 ROOT = Path(__file__).resolve().parents[1]
 
 from audio_quality_config import resolve_asr_verify
 from generation_backends import GenerationBackend, get_backend
+from mlx_memory import idle_unload_seconds, log_idle_unload_memory
 from story_catalog import list_stories, load_story, write_manifest
 from default_narration import (
     SYSTEM_USER_ID,
@@ -82,11 +83,17 @@ class EnqueueResult:
     created: bool
 
 
+_Clock = TypeVar("_Clock", bound=Callable[[], float])
+
+
 class GenerationService:
     def __init__(
         self,
         backend: GenerationBackend | None = None,
         on_catalog_refresh: Callable[[int], None] | None = None,
+        *,
+        _clock: _Clock | None = None,
+        _start_worker: bool = True,
     ) -> None:
         self._backend = backend or get_backend()
         self._on_catalog_refresh = on_catalog_refresh
@@ -94,8 +101,11 @@ class GenerationService:
         self._jobs: dict[str, GenerationJob] = {}
         self._order: list[str] = []
         self._lock = threading.Lock()
+        self._clock = _clock or time.monotonic
+        self._last_activity = self._clock()
         self._worker = threading.Thread(target=self._run_worker, name="generation-worker", daemon=True)
-        self._worker.start()
+        if _start_worker:
+            self._worker.start()
 
     @staticmethod
     def catalog_ids() -> set[str]:
@@ -222,6 +232,7 @@ class GenerationService:
                 for old_id in self._order[:-20]:
                     self._jobs.pop(old_id, None)
                 self._order = self._order[-20:]
+            self._touch_activity_unsafe()
         try:
             self._queue.put_nowait(job_id)
         except Full:
@@ -275,12 +286,60 @@ class GenerationService:
                     return True
         return False
 
+    def _touch_activity_unsafe(self) -> None:
+        self._last_activity = self._clock()
+
+    def _has_running_job_unsafe(self) -> bool:
+        for jid in self._order:
+            job = self._jobs.get(jid)
+            if job and job.state == JobState.RUNNING:
+                return True
+        return False
+
+    def _idle_unload_if_needed(self) -> None:
+        timeout = idle_unload_seconds()
+        if timeout <= 0:
+            return
+        now = self._clock()
+        with self._lock:
+            if now - self._last_activity < timeout:
+                return
+            if self._has_running_job_unsafe():
+                return
+        if not self._queue.empty():
+            with self._lock:
+                self._touch_activity_unsafe()
+            return
+        # Re-check: a job may have been enqueued while we waited on the lock.
+        if not self._queue.empty():
+            return
+        with self._lock:
+            now = self._clock()
+            if now - self._last_activity < timeout:
+                return
+            if self._has_running_job_unsafe():
+                return
+        if not self._queue.empty():
+            return
+        log_idle_unload_memory("before idle TTS unload")
+        if self._backend.idle_unload_tts_if_loaded():
+            log.info(
+                "Idle TTS unload: no jobs for %ds; released model and MLX cache",
+                timeout,
+            )
+            log_idle_unload_memory("after idle TTS unload")
+        with self._lock:
+            self._touch_activity_unsafe()
+
     def _run_worker(self) -> None:
         while True:
             try:
                 job_id = self._queue.get(timeout=0.5)
             except Empty:
+                self._idle_unload_if_needed()
                 continue
+            with self._lock:
+                self._touch_activity_unsafe()
             job = self._get_job(job_id)
             if not job:
                 continue
@@ -371,3 +430,5 @@ class GenerationService:
         finally:
             job.finished_at = time.time()
             job.current_story_id = None
+            with self._lock:
+                self._touch_activity_unsafe()

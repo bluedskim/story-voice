@@ -21,6 +21,10 @@ ProgressCallback = Callable[[int, int, str], None]
 
 
 class GenerationBackend(ABC):
+    def idle_unload_tts_if_loaded(self) -> bool:
+        """Drop resident TTS weights when the worker has been idle (MLX backend only)."""
+        return False
+
     @abstractmethod
     def generate_story(
         self,
@@ -288,6 +292,15 @@ class MLXGenerationBackend(GenerationBackend):
             on_chunk=on_chunk,
         )
         on_progress(total, total, plan.story_id)
+
+    def idle_unload_tts_if_loaded(self) -> bool:
+        generator = self._generator
+        if generator is None:
+            return False
+        if generator.model is None:
+            return False
+        generator._unload_model()
+        return True
 
 
 def get_backend() -> GenerationBackend:
