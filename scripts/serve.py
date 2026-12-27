@@ -950,6 +950,10 @@ def main() -> None:
     if args.generator:
         os.environ["STORY_VOICE_GENERATOR"] = args.generator
 
+    from service_logging import configure_service_logging
+
+    configure_service_logging()
+
     ensure_session_secret()
     warn_if_no_admin_emails()
 

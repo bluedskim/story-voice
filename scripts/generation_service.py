@@ -321,6 +321,10 @@ class GenerationService:
                 return
         if not self._queue.empty():
             return
+        if not self._backend.idle_tts_is_loaded():
+            with self._lock:
+                self._touch_activity_unsafe()
+            return
         log_idle_unload_memory("before idle TTS unload")
         if self._backend.idle_unload_tts_if_loaded():
             log.info(

@@ -21,6 +21,10 @@ ProgressCallback = Callable[[int, int, str], None]
 
 
 class GenerationBackend(ABC):
+    def idle_tts_is_loaded(self) -> bool:
+        """True when this backend currently holds a resident TTS model."""
+        return False
+
     def idle_unload_tts_if_loaded(self) -> bool:
         """Drop resident TTS weights when the worker has been idle (MLX backend only)."""
         return False
@@ -293,12 +297,15 @@ class MLXGenerationBackend(GenerationBackend):
         )
         on_progress(total, total, plan.story_id)
 
-    def idle_unload_tts_if_loaded(self) -> bool:
+    def idle_tts_is_loaded(self) -> bool:
         generator = self._generator
-        if generator is None:
+        return generator is not None and generator.model is not None
+
+    def idle_unload_tts_if_loaded(self) -> bool:
+        if not self.idle_tts_is_loaded():
             return False
-        if generator.model is None:
-            return False
+        generator = self._generator
+        assert generator is not None
         generator._unload_model()
         return True
 
