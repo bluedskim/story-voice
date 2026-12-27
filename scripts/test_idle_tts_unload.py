@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from pathlib import Path
@@ -26,6 +27,9 @@ class _TrackingBackend(GenerationBackend):
         self.tts_loaded = True
         self.idle_unloads = 0
         self.generations = 0
+
+    def idle_tts_is_loaded(self) -> bool:
+        return self.tts_loaded
 
     def idle_unload_tts_if_loaded(self) -> bool:
         if not self.tts_loaded:
@@ -123,6 +127,58 @@ def test_running_job_blocks_idle_unload() -> None:
     assert backend.idle_unloads == 0
 
 
+def _story_voice_log_messages() -> tuple[list[str], logging.Handler]:
+    messages: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Capture()
+    root = logging.getLogger("story_voice")
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    return messages, handler
+
+
+def test_idle_memory_logs_skipped_when_tts_not_loaded() -> None:
+    now, advance = _fake_clock()
+    backend = _TrackingBackend()
+    backend.tts_loaded = False
+    svc = GenerationService(backend=backend, _clock=now, _start_worker=False)
+    messages, handler = _story_voice_log_messages()
+    try:
+        with _patch_idle_timeout(60):
+            with patch("mlx_memory.mlx_memory_snapshot_mb", return_value=(100.0, 50.0)):
+                advance(120)
+                svc._idle_unload_if_needed()
+    finally:
+        logging.getLogger("story_voice").removeHandler(handler)
+    assert backend.idle_unloads == 0
+    joined = "\n".join(messages)
+    assert "MLX memory" not in joined
+    assert "Idle TTS unload" not in joined
+
+
+def test_idle_unload_emits_service_logs() -> None:
+    now, advance = _fake_clock()
+    backend = _TrackingBackend()
+    svc = GenerationService(backend=backend, _clock=now, _start_worker=False)
+    messages, handler = _story_voice_log_messages()
+    try:
+        with _patch_idle_timeout(600):
+            with patch("mlx_memory.mlx_memory_snapshot_mb", return_value=(200.0, 80.0)):
+                advance(601)
+                svc._idle_unload_if_needed()
+    finally:
+        logging.getLogger("story_voice").removeHandler(handler)
+    joined = "\n".join(messages)
+    assert "MLX memory before idle TTS unload" in joined
+    assert "Idle TTS unload: no jobs for 600s" in joined
+    assert "MLX memory after idle TTS unload" in joined
+    assert backend.idle_unloads == 1
+
+
 def test_generation_after_idle_unload_succeeds() -> None:
     """Unload via idle hook; next generate_story reloads transparently."""
     backend = _TrackingBackend()
@@ -142,6 +198,8 @@ def main() -> int:
     test_queued_job_prevents_idle_unload()
     test_enqueue_resets_idle_timer()
     test_running_job_blocks_idle_unload()
+    test_idle_memory_logs_skipped_when_tts_not_loaded()
+    test_idle_unload_emits_service_logs()
     test_generation_after_idle_unload_succeeds()
     print("OK: idle TTS unload")
     return 0
