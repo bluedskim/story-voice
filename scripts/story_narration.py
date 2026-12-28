@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import time
 from dataclasses import dataclass, field
@@ -12,11 +13,13 @@ from asr_verify import (
     ChunkVerifyResult,
     MlxQwenAsr,
     VerifyStats,
-    release_mlx_memory,
     score_chunk,
     should_retry,
     should_skip_mass_retry,
 )
+from mlx_memory import release_mlx_memory_after_unload
+
+log = logging.getLogger("story_voice.narration")
 from audio_quality_config import (
     DEFAULT_ASR_MODEL,
     DEFAULT_CER_THRESHOLD,
@@ -70,10 +73,12 @@ class TtsSession:
         return self._model
 
     def release(self) -> None:
+        # Drop the session reference before _unload_model gc so TTS weights can be collected.
+        self._model = None
         if self._unloader:
             self._unloader()
-        self._model = None
-        release_mlx_memory()
+        else:
+            release_mlx_memory_after_unload()
 
 
 def default_narration_config(verify_asr: bool | None = None) -> NarrationConfig:
@@ -84,6 +89,14 @@ def default_narration_config(verify_asr: bool | None = None) -> NarrationConfig:
 
 ChunkTuple = tuple[str, str, str]  # text, pause_kind, role
 SynthesizeFn = Callable[[object, ChunkTuple, Path], int]
+
+
+def _finish_asr_verify_memory(tts_session: TtsSession, asr: MlxQwenAsr) -> None:
+    """Ensure no TTS/ASR references remain and MLX cache matches idle-unload cleanup."""
+    asr.unload()
+    if getattr(tts_session, "_model", None) is not None:
+        tts_session.release()
+    log.info("ASR verification finished: released model references and MLX cache")
 
 
 def run_asr_verification(
@@ -117,8 +130,8 @@ def run_asr_verification(
             "skipping retries (likely systematic ASR/CER issue)",
             file=sys.stderr,
         )
-        asr.unload()
         stats.asr_seconds = time.time() - t_asr
+        _finish_asr_verify_memory(tts_session, asr)
         return best_paths, stats
 
     max_attempts = 1 + cfg.max_asr_retries
@@ -160,6 +173,6 @@ def run_asr_verification(
                 file=sys.stderr,
             )
 
-    asr.unload()
     stats.asr_seconds = time.time() - t_asr
+    _finish_asr_verify_memory(tts_session, asr)
     return best_paths, stats

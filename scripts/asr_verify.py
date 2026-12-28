@@ -41,12 +41,6 @@ def asr_debug_enabled() -> bool:
     return raw in {"1", "true", "yes", "on", "debug"}
 
 
-def release_mlx_memory() -> None:
-    from mlx_memory import release_mlx_memory as _release
-
-    _release()
-
-
 def extract_transcript(result: Any) -> str:
     """Decode mlx-audio STT output; never use ``str(result)`` (repr blows up CER)."""
     if result is None:
@@ -95,7 +89,9 @@ class MlxQwenAsr:
 
     def unload(self) -> None:
         self._model = None
-        release_mlx_memory()
+        from mlx_memory import release_mlx_memory_after_unload
+
+        release_mlx_memory_after_unload()
 
     def transcribe(self, wav_path: Path) -> str:
         self.load()
