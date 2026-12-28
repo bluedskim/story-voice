@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import time
 from dataclasses import dataclass, field
@@ -12,7 +13,6 @@ from asr_verify import (
     ChunkVerifyResult,
     MlxQwenAsr,
     VerifyStats,
-    release_mlx_memory,
     score_chunk,
     should_retry,
     should_skip_mass_retry,
@@ -23,6 +23,9 @@ from audio_quality_config import (
     DEFAULT_MAX_ASR_RETRIES,
     asr_verify_enabled,
 )
+from mlx_memory import release_mlx_memory_after_unload
+
+log = logging.getLogger("story_voice.narration")
 
 
 @dataclass
@@ -70,10 +73,12 @@ class TtsSession:
         return self._model
 
     def release(self) -> None:
+        # Drop the session reference before _unload_model gc so TTS weights can be collected.
+        self._model = None
         if self._unloader:
             self._unloader()
-        self._model = None
-        release_mlx_memory()
+        else:
+            release_mlx_memory_after_unload()
 
 
 def default_narration_config(verify_asr: bool | None = None) -> NarrationConfig:
@@ -86,6 +91,14 @@ ChunkTuple = tuple[str, str, str]  # text, pause_kind, role
 SynthesizeFn = Callable[[object, ChunkTuple, Path], int]
 
 
+def _finish_asr_verify_memory(tts_session: TtsSession, asr: MlxQwenAsr) -> None:
+    """Ensure no TTS/ASR references remain and MLX cache matches idle-unload cleanup."""
+    asr.unload()
+    if getattr(tts_session, "_model", None) is not None:
+        tts_session.release()
+    log.info("ASR verification finished: released model references and MLX cache")
+
+
 def run_asr_verification(
     chunks: list[ChunkTuple],
     chunk_paths: list[Path],
@@ -94,72 +107,78 @@ def run_asr_verification(
     synthesize: SynthesizeFn,
 ) -> tuple[list[Path], VerifyStats]:
     stats = VerifyStats()
-    tts_session.release()
     asr = MlxQwenAsr(cfg.asr_model)
-
     best_paths = list(chunk_paths)
     best_cer = [1.0] * len(chunks)
     attempt_counts = [1] * len(chunks)
-
     t_asr = time.time()
-    for i, chunk in enumerate(chunks):
-        text = chunk[0]
-        cer, hyp = score_chunk(asr, best_paths[i], text)
-        best_cer[i] = cer
-        stats.chunk_results.append(ChunkVerifyResult(index=i, cer=cer, attempts=1, hypothesis=hyp))
-        print(f"  ASR chunk {i + 1}/{len(chunks)} CER={cer:.3f}", file=sys.stderr)
+    memory_finalized = False
 
-    fail_count = sum(1 for cer in best_cer if cer > cfg.cer_threshold)
-    if should_skip_mass_retry(fail_count, len(chunks)):
-        stats.mass_retry_skipped = True
-        print(
-            f"WARN: {fail_count}/{len(chunks)} chunks above CER {cfg.cer_threshold} — "
-            "skipping retries (likely systematic ASR/CER issue)",
-            file=sys.stderr,
-        )
-        asr.unload()
+    def _finalize_memory() -> None:
+        nonlocal memory_finalized
+        if memory_finalized:
+            return
+        memory_finalized = True
         stats.asr_seconds = time.time() - t_asr
-        return best_paths, stats
+        _finish_asr_verify_memory(tts_session, asr)
 
-    max_attempts = 1 + cfg.max_asr_retries
-    retry_round = 0
-    while retry_round < cfg.max_asr_retries:
-        indices = [
-            i
-            for i, cer in enumerate(best_cer)
-            if should_retry(cer, cfg.cer_threshold, attempt_counts[i], max_attempts)
-        ]
-        if not indices:
-            break
-        retry_round += 1
-        print(f"ASR retry round {retry_round}: chunks {indices}", file=sys.stderr)
+    tts_session.release()
+    try:
+        for i, chunk in enumerate(chunks):
+            text = chunk[0]
+            cer, hyp = score_chunk(asr, best_paths[i], text)
+            best_cer[i] = cer
+            stats.chunk_results.append(ChunkVerifyResult(index=i, cer=cer, attempts=1, hypothesis=hyp))
+            print(f"  ASR chunk {i + 1}/{len(chunks)} CER={cer:.3f}", file=sys.stderr)
 
-        asr.unload()
-        _ = tts_session.model
-        for i in indices:
-            out = best_paths[i].with_name(f"chunk_{i:04d}_retry{retry_round}.wav")
-            synthesize(tts_session.model, chunks[i], out)
-            stats.retry_generations += 1
-
-        tts_session.release()
-        asr.load()
-        for i in indices:
-            retry_path = best_paths[i].with_name(f"chunk_{i:04d}_retry{retry_round}.wav")
-            cer, hyp = score_chunk(asr, retry_path, chunks[i][0])
-            attempt_counts[i] += 1
-            if cer <= best_cer[i]:
-                best_cer[i] = cer
-                best_paths[i] = retry_path
-            for row in stats.chunk_results:
-                if row.index == i:
-                    row.cer = best_cer[i]
-                    row.attempts = attempt_counts[i]
-                    row.hypothesis = hyp
+        fail_count = sum(1 for cer in best_cer if cer > cfg.cer_threshold)
+        if should_skip_mass_retry(fail_count, len(chunks)):
+            stats.mass_retry_skipped = True
             print(
-                f"  ASR chunk {i + 1} after retry CER={cer:.3f} (best={best_cer[i]:.3f})",
+                f"WARN: {fail_count}/{len(chunks)} chunks above CER {cfg.cer_threshold} — "
+                "skipping retries (likely systematic ASR/CER issue)",
                 file=sys.stderr,
             )
+            return best_paths, stats
 
-    asr.unload()
-    stats.asr_seconds = time.time() - t_asr
-    return best_paths, stats
+        max_attempts = 1 + cfg.max_asr_retries
+        retry_round = 0
+        while retry_round < cfg.max_asr_retries:
+            indices = [
+                i
+                for i, cer in enumerate(best_cer)
+                if should_retry(cer, cfg.cer_threshold, attempt_counts[i], max_attempts)
+            ]
+            if not indices:
+                break
+            retry_round += 1
+            print(f"ASR retry round {retry_round}: chunks {indices}", file=sys.stderr)
+
+            asr.unload()
+            for i in indices:
+                out = best_paths[i].with_name(f"chunk_{i:04d}_retry{retry_round}.wav")
+                synthesize(tts_session.model, chunks[i], out)
+                stats.retry_generations += 1
+
+            tts_session.release()
+            asr.load()
+            for i in indices:
+                retry_path = best_paths[i].with_name(f"chunk_{i:04d}_retry{retry_round}.wav")
+                cer, hyp = score_chunk(asr, retry_path, chunks[i][0])
+                attempt_counts[i] += 1
+                if cer <= best_cer[i]:
+                    best_cer[i] = cer
+                    best_paths[i] = retry_path
+                for row in stats.chunk_results:
+                    if row.index == i:
+                        row.cer = best_cer[i]
+                        row.attempts = attempt_counts[i]
+                        row.hypothesis = hyp
+                print(
+                    f"  ASR chunk {i + 1} after retry CER={cer:.3f} (best={best_cer[i]:.3f})",
+                    file=sys.stderr,
+                )
+
+        return best_paths, stats
+    finally:
+        _finalize_memory()

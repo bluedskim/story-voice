@@ -131,6 +131,7 @@ def narrate_story_multivoice(
     try:
         if tts_session is not None:
             active_model = tts_session.model
+            model = None
         elif model is None:
             raise RuntimeError(
                 "TTS model is unloaded; use StoryGenerator._load_model() before narrating"
@@ -160,6 +161,7 @@ def narrate_story_multivoice(
             voice_label_for_index=_voice_label,
             on_chunk=on_chunk,
         )
+        active_model = None
         chunk_paths = [Path(p) for p in _files]
         t_asr = 0.0
         retries = 0

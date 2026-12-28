@@ -280,12 +280,11 @@ class MLXGenerationBackend(GenerationBackend):
             on_progress(current, total, plan.story_id)
 
         on_progress(0, total, plan.story_id)
-        active_model = generator._load_model()
         narrate_story_multivoice(
             plan.markup_body,
             output_path,
             resolve_voice,
-            active_model,
+            None if session else generator._load_model(),
             max_chars=generator.max_chars,
             sentence_pause=generator.sentence_pause,
             paragraph_pause=generator.paragraph_pause,
