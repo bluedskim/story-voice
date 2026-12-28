@@ -72,11 +72,12 @@ def test_multivoice_backend_reload_after_asr_job() -> None:
         **kwargs,
     ) -> None:
         del kwargs
-        models_seen.append(model)
+        active = model
         if narration_config and narration_config.verify_asr:
             assert tts_session is not None
-            _ = tts_session.model
+            active = tts_session.model
             tts_session.release()
+        models_seen.append(active)
         out_path.write_bytes(b"RIFF")
         if on_chunk:
             on_chunk(1, 1)
